@@ -38,7 +38,7 @@ impl BatchRunner {
         let stopping = self
             .active_job
             .as_ref()
-            .is_some_and(|job| job.stop.load(Ordering::Relaxed));
+            .is_some_and(|job| job.stop.is_stop_requested());
         let mut panel = div()
             .id("progress-panel")
             .w_full()
@@ -100,12 +100,13 @@ impl BatchRunner {
                 .saturating_mul(100)
                 .checked_div(job.total)
                 .unwrap_or_default();
+            let running_count = job.running_files.len();
             let current = job
-                .current_file
-                .as_deref()
-                .and_then(|path| Path::new(path).file_name())
-                .map(|name| name.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "—".to_owned());
+                .running_files
+                .values()
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
             let fraction = if job.total == 0 {
                 0.0
             } else {
@@ -122,7 +123,7 @@ impl BatchRunner {
                             .gap_1()
                             .child(div().flex_shrink_0().whitespace_nowrap().text_sm().child(
                                 format!(
-                                    "Completed: {}/{} ({}%) | Elapsed: {} | Current file:",
+                                    "Completed: {}/{} ({}%) | Elapsed: {} | Running ({running_count}):",
                                     job.completed,
                                     job.total,
                                     percent,

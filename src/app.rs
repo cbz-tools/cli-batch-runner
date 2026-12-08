@@ -7,13 +7,12 @@ mod settings;
 
 use std::{
     cell::Cell,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, HashSet, VecDeque},
     fs,
     path::{Path, PathBuf},
     rc::Rc,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
         mpsc::{self, Receiver},
     },
     thread,
@@ -52,7 +51,7 @@ use crate::{
     config::{self, AppConfig, CliProfile, NonZeroExit},
     job_log::{FileJobLog, FileStatus, JobLog, JobResultCounts, timestamp_now},
     log_store,
-    runner::{self, JobSnapshot, RunnerEvent, RunnerFile},
+    runner::{self, JobSnapshot, JobStop, RunnerEvent, RunnerFile},
 };
 
 const APP_TITLE: &str = "CLI Batch Runner";
@@ -274,11 +273,13 @@ impl FileSelection {
 struct TabState {
     profile: CliProfile,
     settings_expanded: bool,
+    settings_scroll: ScrollHandle,
     settings_error: Option<String>,
     name: Entity<InputState>,
     exe: Entity<InputState>,
     args: Entity<TextareaState>,
     directory: Entity<InputState>,
+    parallel_jobs: Entity<InputState>,
     file_filter: Entity<InputState>,
     file_filter_text: String,
     files: Vec<QueuedFile>,
@@ -315,6 +316,11 @@ impl TabState {
             state.set_value(directory_value, window, cx);
             state
         });
+        let parallel_jobs = cx.new(|cx| {
+            let mut state = InputState::new(window, cx);
+            state.set_value(profile.parallel_jobs.to_string(), window, cx);
+            state
+        });
         let file_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter files..."));
         let filter_tab_id = profile.id;
         cx.subscribe(&file_filter, move |this, filter, event: &InputEvent, cx| {
@@ -348,11 +354,13 @@ impl TabState {
             draft_log_history: profile.keep_job_log_history,
             profile,
             settings_expanded: false,
+            settings_scroll: ScrollHandle::default(),
             settings_error: None,
             name,
             exe,
             args,
             directory,
+            parallel_jobs,
             file_filter,
             file_filter_text: String::new(),
             files: Vec::new(),
@@ -454,8 +462,8 @@ struct ActiveJob {
     total: usize,
     completed: usize,
     started: Instant,
-    current_file: Option<String>,
-    stop: Arc<AtomicBool>,
+    running_files: BTreeMap<usize, String>,
+    stop: Arc<JobStop>,
 }
 
 struct FileRow {
@@ -532,8 +540,8 @@ pub struct BatchRunner {
     rename_input: Entity<InputState>,
     rename_error: Option<String>,
     log_dialog: Option<(Uuid, Option<Uuid>)>,
-    last_window_position: Option<[f32; 2]>,
-    last_position_write: Instant,
+    last_window_bounds: [f32; 4],
+    last_window_write: Instant,
     cleanup_on_drop: bool,
 }
 
@@ -547,7 +555,7 @@ impl BatchRunner {
         cx: &mut Context<Self>,
     ) -> Self {
         config.normalize();
-        let initial_window_position = window.bounds().origin;
+        let initial_window_bounds = normal_window_bounds(window);
         let mut banner = load_warning;
         if prepare_logs {
             match log_store::prepare_session() {
@@ -675,11 +683,8 @@ impl BatchRunner {
             rename_input,
             rename_error: None,
             log_dialog: None,
-            last_window_position: Some([
-                initial_window_position.x.as_f32(),
-                initial_window_position.y.as_f32(),
-            ]),
-            last_position_write: Instant::now(),
+            last_window_bounds: initial_window_bounds,
+            last_window_write: Instant::now(),
             cleanup_on_drop: prepare_logs,
         }
     }
@@ -1110,12 +1115,28 @@ impl BatchRunner {
             return;
         };
         let tab = &self.tabs[index];
+        let parallel_jobs = tab
+            .parallel_jobs
+            .read(cx)
+            .value()
+            .trim()
+            .parse::<usize>()
+            .ok();
+        let max_parallel_jobs = config::max_parallel_jobs();
+        let Some(parallel_jobs) = parallel_jobs.filter(|jobs| *jobs <= max_parallel_jobs) else {
+            self.tabs[index].settings_error = Some(format!(
+                "Parallel jobs must be between 0 and {max_parallel_jobs}."
+            ));
+            cx.notify();
+            return;
+        };
         let profile = CliProfile {
             id: tab.profile.id,
             display_name: tab.name.read(cx).value().to_string().trim().to_owned(),
             exe_path: tab.exe.read(cx).value().to_string().trim().to_owned(),
             args_template: tab.args.read(cx).value().to_string(),
             working_directory: tab.directory.read(cx).value().to_string().trim().to_owned(),
+            parallel_jobs,
             on_non_zero_exit: tab.draft_non_zero_exit,
             keep_job_log_history: tab.draft_log_history,
         };
@@ -1171,6 +1192,9 @@ impl BatchRunner {
             });
             tab.directory.update(cx, |state, cx| {
                 state.set_value(profile.working_directory, window, cx)
+            });
+            tab.parallel_jobs.update(cx, |state, cx| {
+                state.set_value(profile.parallel_jobs.to_string(), window, cx)
             });
             tab.settings_error = None;
             tab.settings_expanded = false;
@@ -1270,7 +1294,7 @@ impl BatchRunner {
             paths,
             files,
         };
-        let stop = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(JobStop::default());
         let worker_stop = Arc::clone(&stop);
         let (tx, rx) = mpsc::channel();
         let _worker = thread::spawn(move || runner::run_job(snapshot, worker_stop, tx));
@@ -1280,7 +1304,7 @@ impl BatchRunner {
             total,
             completed: 0,
             started: Instant::now(),
-            current_file: None,
+            running_files: BTreeMap::new(),
             stop,
         });
         self.banner = None;
@@ -1306,22 +1330,22 @@ impl BatchRunner {
 
     fn stop_job(&mut self) {
         if let Some(job) = &self.active_job {
-            job.stop.store(true, Ordering::Relaxed);
+            job.stop.request_stop();
         }
     }
 
     fn process_runner_events(&mut self, events: Vec<RunnerEvent>) {
         for event in events {
             match event {
-                RunnerEvent::FileStarted { entry, .. } => {
+                RunnerEvent::FileStarted { index, entry } => {
                     let Some(job) = &mut self.active_job else {
                         continue;
                     };
                     let tab_id = job.tab_id;
-                    let log_index = job.completed + 1;
+                    let log_index = index + 1;
                     let total = job.total;
                     let file_id = entry.file_id;
-                    job.current_file = Some(entry.path.clone());
+                    job.running_files.insert(index, entry.file_name.clone());
                     self.file_logs.insert(
                         (tab_id, file_id),
                         format_log_entry(&entry, log_index, total),
@@ -1329,19 +1353,19 @@ impl BatchRunner {
                     self.update_job_file_entry(tab_id, entry);
                     self.apply_queue_file_state(tab_id, file_id, FileStatus::Running, None, None);
                 }
-                RunnerEvent::FileFinished { entry, .. } => {
+                RunnerEvent::FileFinished { index, entry } => {
                     let Some(job) = &mut self.active_job else {
                         continue;
                     };
                     let tab_id = job.tab_id;
                     job.completed += 1;
-                    let log_index = job.completed;
+                    let log_index = index + 1;
                     let total = job.total;
                     let file_id = entry.file_id;
                     let status = entry.status;
                     let exit_code = entry.exit_code;
                     let failure_detail = entry.error.clone();
-                    job.current_file = None;
+                    job.running_files.remove(&index);
                     self.file_logs.insert(
                         (tab_id, file_id),
                         format_log_entry(&entry, log_index, total),
@@ -1476,6 +1500,11 @@ impl BatchRunner {
                 || tab.exe.read(cx).focus_handle(cx).is_focused(window)
                 || tab.args.read(cx).focus_handle(cx).is_focused(window)
                 || tab.directory.read(cx).focus_handle(cx).is_focused(window)
+                || tab
+                    .parallel_jobs
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
         }) || self
             .rename_input
             .read(cx)
@@ -1683,30 +1712,46 @@ impl BatchRunner {
         Some(text)
     }
 
-    fn persist_window_bounds(&mut self, window: &Window) {
+    pub fn persist_window_bounds(&mut self, window: &Window, closing: bool) {
         if !self.config_save_allowed
-            || self.last_position_write.elapsed() < Duration::from_millis(500)
+            || (!closing && self.last_window_write.elapsed() < Duration::from_millis(500))
         {
             return;
         }
-        let bounds = window.bounds();
-        let next = [bounds.origin.x.as_f32(), bounds.origin.y.as_f32()];
-        if self
-            .last_window_position
-            .is_some_and(|old| old.iter().zip(next).all(|(a, b)| (a - b).abs() < 1.0))
+        let next = normal_window_bounds(window);
+        let [x, y, width, height] = next;
+        if next.iter().any(|value| !value.is_finite())
+            || width <= 0.
+            || height <= 0.
+            || self
+                .last_window_bounds
+                .iter()
+                .zip(next)
+                .all(|(a, b)| (a - b).abs() < 1.0)
         {
             return;
         }
-        self.last_window_position = Some(next);
-        self.last_position_write = Instant::now();
-        self.config.window_x = Some(next[0]);
-        self.config.window_y = Some(next[1]);
-        self.config.tabs = self.tabs.iter().map(|tab| tab.profile.clone()).collect();
-        self.config.selected_tab_id = self.selected_tab_id;
-        if let Err(error) = config::save(&self.config) {
-            self.banner = Some(error);
+        self.last_window_write = Instant::now();
+        self.config.window_x = Some(x);
+        self.config.window_y = Some(y);
+        self.config.window_w = Some(width);
+        self.config.window_h = Some(height);
+        self.config = self.config_snapshot();
+        match config::save(&self.config) {
+            Ok(()) => self.last_window_bounds = next,
+            Err(error) => self.banner = Some(error),
         }
     }
+}
+
+fn normal_window_bounds(window: &Window) -> [f32; 4] {
+    let bounds = window.window_bounds().get_bounds();
+    [
+        bounds.origin.x.as_f32(),
+        bounds.origin.y.as_f32(),
+        bounds.size.width.as_f32(),
+        bounds.size.height.as_f32(),
+    ]
 }
 
 impl Drop for BatchRunner {
@@ -1720,7 +1765,7 @@ impl Drop for BatchRunner {
 impl Render for BatchRunner {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         window.set_window_title(APP_TITLE);
-        self.persist_window_bounds(window);
+        self.persist_window_bounds(window, false);
         let settings_mode = self.settings_mode_active();
         let modal_owns_keyboard = self.show_about
             || self.show_help

@@ -6,7 +6,7 @@ A Windows desktop app for running a CLI tool over a queue of files. Save tools a
 
 1. **CLI Tool Management** — Manage multiple CLI tools in tabs.
 2. **File Registration** — Add files or folders, with drag-and-drop support.
-3. **Batch Execution** — Run visible or selected files sequentially, see the target count, and stop a batch.
+3. **Batch Execution** — Run visible or selected files with a configurable parallel limit, see the target count, and stop a batch.
 4. **Log Management** — View, copy, and export per-file and batch logs, with optional run history.
 
 ## Download

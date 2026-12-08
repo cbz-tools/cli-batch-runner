@@ -9,6 +9,10 @@ use std::{
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+pub fn max_parallel_jobs() -> usize {
+    std::thread::available_parallelism().map_or(1, usize::from)
+}
+
 pub const CURRENT_SCHEMA_VERSION: u32 = 1;
 pub const DEFAULT_THEME_NAME: &str = "Default Light";
 static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -33,6 +37,8 @@ pub struct CliProfile {
     pub args_template: String,
     pub working_directory: String,
     #[serde(default)]
+    pub parallel_jobs: usize,
+    #[serde(default)]
     pub on_non_zero_exit: NonZeroExit,
     #[serde(default)]
     pub keep_job_log_history: bool,
@@ -46,6 +52,7 @@ impl CliProfile {
             exe_path: String::new(),
             args_template: String::new(),
             working_directory: String::new(),
+            parallel_jobs: 0,
             on_non_zero_exit: NonZeroExit::Continue,
             keep_job_log_history: false,
         }
@@ -62,6 +69,8 @@ pub struct AppConfig {
     pub selected_tab_id: Option<Uuid>,
     pub window_x: Option<f32>,
     pub window_y: Option<f32>,
+    pub window_w: Option<f32>,
+    pub window_h: Option<f32>,
 }
 
 impl Default for AppConfig {
@@ -74,12 +83,18 @@ impl Default for AppConfig {
             tabs: vec![first],
             window_x: None,
             window_y: None,
+            window_w: None,
+            window_h: None,
         }
     }
 }
 
 impl AppConfig {
     pub fn normalize(&mut self) {
+        let max_parallel_jobs = max_parallel_jobs();
+        for tab in &mut self.tabs {
+            tab.parallel_jobs = tab.parallel_jobs.min(max_parallel_jobs);
+        }
         if self.tabs.is_empty() {
             self.selected_tab_id = None;
             return;

@@ -108,6 +108,8 @@ impl BatchRunner {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.app_focus.focus(window, cx);
                         if let Some(tab) = this.tabs.iter_mut().find(|tab| tab.profile.id == id) {
+                            tab.settings_scroll
+                                .set_offset(gpui_kit::point(px(0.), px(0.)));
                             tab.settings_expanded = true;
                         }
                         cx.notify();
@@ -174,17 +176,33 @@ impl BatchRunner {
             )
             .child(
                 div()
-                    .id("settings-form-scroll")
+                    .id("settings-form-area")
+                    .relative()
+                    .w_full()
                     .flex()
-                    .flex_col()
                     .flex_1()
                     .min_h(px(0.))
-                    .gap_3()
-                    .overflow_y_scroll()
-                    .children(self.render_settings_profile_fields(id, cx))
-                    .children(self.render_settings_argument_fields(id, cx))
-                    .children(self.render_settings_directory_field(id, cx))
-                    .children(self.render_settings_job_options(id, cx)),
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .id("settings-form-scroll")
+                            .flex_1()
+                            .min_w(px(0.))
+                            .overflow_y_scroll()
+                            .track_scroll(&tab.settings_scroll)
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_3()
+                                    .pr_6()
+                                    .children(self.render_settings_profile_fields(id, cx))
+                                    .children(self.render_settings_argument_fields(id, cx))
+                                    .children(self.render_settings_directory_field(id, cx))
+                                    .children(self.render_settings_job_options(id, cx)),
+                            ),
+                    )
+                    .child(Scrollbar::vertical(&tab.settings_scroll).mode(ScrollbarMode::Always)),
             )
             .child(div().h(px(1.)).w_full().bg(cx.theme().border))
             .child(
@@ -300,7 +318,7 @@ impl BatchRunner {
             Textarea::new(&tab.args)
                                         .aria_label("Arguments")
                                         .accessibility_id("arguments")
-                                        .h(px(126.))
+                                        .h(px(84.))
                                         .disabled(locked).into_any_element(),
             div()
                                         .text_sm()
@@ -376,6 +394,28 @@ impl BatchRunner {
         let tab = &self.tabs[index];
         let locked = self.locked(id);
         let mut fields = vec![
+            div()
+                .flex()
+                .items_center()
+                .gap_3()
+                .child(div().w(px(180.)).text_sm().child("Parallel jobs"))
+                .child(
+                    Input::new(&tab.parallel_jobs)
+                        .id("parallel-jobs")
+                        .aria_label("Parallel jobs")
+                        .disabled(locked)
+                        .w(px(64.)),
+                )
+                .child(
+                    div()
+                        .text_sm()
+                        .text_color(cx.theme().muted_foreground)
+                        .child(format!(
+                            "0–{}; 0 = automatic, 1 = sequential.",
+                            config::max_parallel_jobs()
+                        )),
+                )
+                .into_any_element(),
             div()
                 .flex()
                 .items_center()
